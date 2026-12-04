@@ -126,10 +126,13 @@ shell.doubleClickCurrentCell()
 5. 值来源 → 检查是否依赖了历史残留（铁律六）
 6. 都通了但数据不对 → 用黄金样本比对定位差异
 
-## 环境备注（caiwu-rpa 项目）
+## 环境适配说明
 
-- Python: `D:\Python\Python313\python.exe`（xlwings 0.37.16 / pywin32 312 / pillow 已装）
-- SAP PRD: 连接名 `AA S4HANA PRD`，Client 800，语言 ZH；凭据在 Windows 凭据管理器 `SAP_Production_Account`
-- 业务文件读写必须走 xlwings/Excel COM（DLP 透明加密，文件头 `87 7D`，pandas/openpyxl 读到密文）
-- 测试导出落点：`tests/sandbox/`；严禁写 NAS 生产路径与 `D:\RPA\UiPath\`
-- 登录序列：杀 saplogon → 等 3s → openConnection（重试 5 次）→ 等 8s → 填 BNAME/BCODE/MANDT/LANGU → Enter → 等 2s
+本 skill 只含通用方法论。**项目专属环境信息**（Python 路径、SAP 连接名/Client/凭据键名、DLP 加密策略、沙箱目录红线、登录序列常量等）不在本 skill 内——使用前先读所在项目的 AGENTS.md 与项目文档，将其注入到你的实现配置中。
+
+新项目接入本 skill 时的检查清单：
+- [ ] Python 环境与依赖（xlwings/pywin32/pillow）确认
+- [ ] SAP 连接名、Client、语言、凭据存储方式（keyring 键名等）
+- [ ] 文件读写通道（是否有 DLP/透明加密 → 决定必须走 Excel COM 还是可用其他库）
+- [ ] 导出落点沙箱目录与生产路径红线
+- [ ] 登录序列常量（各步固定 Delay 按目标系统实测校准）
