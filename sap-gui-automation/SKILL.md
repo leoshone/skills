@@ -84,6 +84,26 @@ def wait_and_allow(timeout=1800, poll=1.0):  # 持续轮询，不 return！
 
 配合导出前 `threading.Thread(target=wait_and_allow, daemon=True).start()`（单例、早于 press）。
 
+
+### ⚠️ 坑 C：方案 B「GUI Scripting 直接读 wnd[1] 模态框」对安全弹窗不成立
+
+实测（2026-12-08）：把安全配置改回询问模式（`SecurityLevel=1` 触发弹窗），
+弹窗出现后用独立 Python 进程探测 COM：
+
+```
+GetObject('SAPGUI')          → OK（外壳对象能拿到）
+GetScriptingEngine()         → -2147352573 '找不到成员'（引擎拿不到）
+findById('wnd[1]', False)    → 无从调用
+```
+
+SAP GUI 安全弹窗是 Win32 原生 `#32770` 模态框，独立 UI 线程，**一旦出现就把整个
+GUI Scripting COM 通道挂死**——连 `GetScriptingEngine()` 都失败，根本读不到 wnd[1]。
+所谓 `AllowModalWindowScripting=1` 只对 SAP 自己的 wnd[1] 模态窗口有效，对此安全框无效。
+
+**结论**：安全弹窗只能从源头消除（首选）或进程外 Win32 点击（兜底）；
+不能靠 COM 读元素。另注：`SecurityLevel=0` 才是真正主控开关——它为 0 时
+即使 LocalSecurity=1 + DefaultAction=1 也不弹窗（实测）。
+
 **其他非安全类模态框**（Export As、另存为、布局选择）用铁律三/四的 COM 属性操作即可——它们不阻塞 COM，因为脚本主动触发、知道何时出现。
 
 ## 铁律三：控件定位用属性遍历，禁止硬编码 btn[N]
