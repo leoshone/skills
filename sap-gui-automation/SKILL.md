@@ -1,6 +1,6 @@
 ---
 name: sap-gui-automation
-description: This skill should be used when automating SAP GUI interfaces via GUI Scripting (COM) with Python — logging in, navigating transactions, filling selection screens, handling modal dialogs (security popups, Export As, layout selection), exporting data, or debugging stuck SAP automation scripts. Encodes hard-won field rules from the caiwu-rpa RPA rewrite project screenshot-first debugging, Win32 external dialog handling, tooltip-based control lookup, exact-match layout selection, and never coordinate-clicking.
+description: This skill should be used when automating SAP GUI interfaces via GUI Scripting (COM) with Python — logging in, navigating transactions, filling selection screens, handling modal dialogs (security popups, Export As, layout selection), exporting data, or debugging stuck SAP automation scripts. Encodes hard-won field rules from the caiwu-rpa RPA rewrite project: screenshot-first debugging, eliminating SAP GUI security popups at the source via registry config (preferred), Win32 watcher as a documented last-resort pitfall, tooltip-based control lookup, exact-match layout selection, and never coordinate-clicking.
 agent_created: true
 ---
 
@@ -20,48 +20,71 @@ ImageGrab.grab().save('screen.png')   # 或用项目内 src/flow1/screen_grab.py
 然后用视觉工具分析截图：卡在哪个弹窗？弹窗上有什么字段和按钮？确认后再动手。
 **循环**：截 → 分析 → 处理 → 再截确认。连续重试同一操作而不看现场是最大禁忌。
 
-## 铁律二：模态弹窗用 Win32 外部处理，禁止 COM 内点击
+## 铁律二：安全弹窗从源头消除（首选）——配置注册表，禁止依赖点击
 
-**根因**：GUI Scripting COM 调用是同步的。模态弹窗（SAP GUI 安全确认、另存为等）一出现，COM 通道被挂起，`press()` 阻塞直到 RPC 超时（`-2147023170`）——脚本假死但 SAP 还在等点击。
+**SAP GUI 安全性弹窗**（"您要批准访问文件?" / "是否要授权修改此目录及其所有子目录?"）会**模态阻塞** GUI Scripting 的同步 COM 调用——脚本卡在导出那一行，SAP 在等点击。处理它有两条路：**从源头消除**（首选）和**外部点击**（坑，见下）。
 
-**方案**：从进程外部用 Win32 API 处理：
+### ✅ 首选方案：配置 SAP GUI 本地安全策略，让弹窗根本不出现
+
+这是**本地客户端配置**，改完后所有文件操作静默通过——无需 watcher、无需模拟点击、零运行时开销。
+
+```text
+HKCU\Software\SAP\SAPGUI Front\SAP Frontend Server\Security
+  LocalSecurity = "0"   (REG_SZ)      ← 全局允许（对应 GUI 的"Disabled/已禁止"）
+  SecurityLevel = 0     (REG_DWORD)
+  DefaultAction = 0     (REG_DWORD)
+```
+
+- **必须完全重启 SAP GUI 才生效**：`taskkill /F /IM saplogon.exe` / `saplgpad.exe` / `sapgui.exe`，然后重新登录。只改注册表不重启 = 无效。
+- **验证方法**：跑一次导出计时 + 枚举 `#32770` 弹窗确认零安全框；实测导出 55s（vs 有弹窗时 74s~29min）。
+- **明确告知用户**：全局允许降低本地文件安全防护，仅限专用/受控机器。企业共享机应走 IT 批准的组策略（GPP 注册表项）配置。
+
+### ⚠️ 坑 A：`LocalSecurity=1` + TrustedPaths 白名单不够
+
+设 `LocalSecurity="1"`（定制）+ `TrustedPaths` 白名单**只覆盖"访问文件"授权**，**不覆盖"创建文件/目录"授权**——后者是 SAP 的另一种授权类型（弹窗文案"是否要授权修改此目录及其所有子目录?"）。实测配了白名单仍弹窗。要彻底消除必须 `LocalSecurity=0`。
+
+### ⚠️ 坑 B：点模态框的 watcher 方案（旧方案，仅兜底，不要首选）
+
+若**无法改客户端配置**（企业策略锁定），才用外部 Win32 点击。但这是一条踩满坑的路：
+
+1. **COM 内点击必失败**：GUI Scripting COM 是同步的，模态弹窗一出现 COM 挂起，`press()` 阻塞到 RPC 超时（`-2147023170`）——脚本根本执行不到"点弹窗"那行。必须用**进程外部** Win32。
+2. **watcher 必须在任何 press 之前启动**：弹窗在 press 那一刻就模态阻塞，press 之后再启 watcher 永远等不到时机（实测卡 29 分钟）。
+3. **点掉一个弹窗后不能退出**：一次跑批有 ZFI032/FAGLL03 两次导出、各弹一次框；旧代码 `if click(): return True` 点掉第一个就结束 → 第二个无人处理卡死。必须持续轮询直到超时。
+4. **按钮文本双语言**：中文系统上实测是 `&Allow`（英文），关键词库要含 `Allow/允许/批准/Yes`。
+5. **进程级单例**：整个跑批只启一个 watcher 线程，避免多点。
 
 ```python
-import win32gui, win32con
+import win32gui, win32con, threading, time
 
-# 1. FindWindow 找 #32770 弹窗（按标题匹配，如 'SAP GUI 安全性'）
-# 2. EnumChildWindows 枚举子按钮
-# 3. 按文本匹配（必须双语言）后 SendMessage(BM_CLICK) 点击
-def click_dialog_button(title_kw, text_kw_list=('允许', 'Allow', '是', 'Yes', '确定', 'OK')):
+_ALLOW_KW = ('允许','批准','Allow','Approve','是','Yes','确定','OK')
+def click_allow():
     hwnd = None
     def find(h, _):
         nonlocal hwnd
-        import win32gui
-        if win32gui.IsWindowVisible(h) and title_kw in win32gui.GetWindowText(h):
+        if win32gui.IsWindowVisible(h) and 'SAP GUI 安全性' in win32gui.GetWindowText(h):
             hwnd = h
     win32gui.EnumWindows(find, None)
-    if not hwnd:
-        return False
+    if not hwnd: return False
     hit = None
-    def find_btn(h, _):
+    def btn(h, _):
         nonlocal hit
-        import win32gui
-        t = win32gui.GetWindowText(h)
-        if any(kw in t for kw in text_kw_list):
-            hit = h
-    win32gui.EnumChildWindows(hwnd, find_btn, None)
+        if any(k in win32gui.GetWindowText(h) for k in _ALLOW_KW): hit = h
+    win32gui.EnumChildWindows(hwnd, btn, None)
     if hit:
         win32gui.SendMessage(hit, win32con.BM_CLICK, 0, 0)
         return True
     return False
+
+def wait_and_allow(timeout=1800, poll=1.0):  # 持续轮询，不 return！
+    end = time.time() + timeout
+    while time.time() < end:
+        click_allow()          # 点掉后继续守候下一个弹窗
+        time.sleep(poll)
 ```
 
-要点：
-- 按钮文本**双语言匹配**（中文系统上按钮可能显示 `&Allow`——实测如此）
-- `SendMessage` 后台可点，不依赖前台焦点
-- 主流程触发导出前，先起**后台轮询线程**守弹窗；press 阻塞超时也无妨
+配合导出前 `threading.Thread(target=wait_and_allow, daemon=True).start()`（单例、早于 press）。
 
-已验证场景：`SAP GUI 安全性`（`&Allow` 按钮）、信息/确认框。
+**其他非安全类模态框**（Export As、另存为、布局选择）用铁律三/四的 COM 属性操作即可——它们不阻塞 COM，因为脚本主动触发、知道何时出现。
 
 ## 铁律三：控件定位用属性遍历，禁止硬编码 btn[N]
 
@@ -120,7 +143,7 @@ shell.doubleClickCurrentCell()
 ## 通用排障流程
 
 1. 卡住 → 截图（铁律一）
-2. 弹窗阻塞 → Win32 外部点掉（铁律二）
+2. **安全弹窗反复弹 → 先配注册表 LocalSecurity=0 并重启 SAP GUI（铁律二首选）；点模态框 watcher 仅兜底**
 3. 控件找不到 → 遍历+tooltip 匹配（铁律三），下拉框用 entries（铁律四）
 4. 布局/行选择 → 直填或按值查找（铁律五）
 5. 值来源 → 检查是否依赖了历史残留（铁律六）
